@@ -1,0 +1,16 @@
+[Unit]
+Description=Bonn Ausländeramt Termin checker (writes status.json for the Ashianeh site)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=termincheck
+WorkingDirectory=/opt/termincheck
+Environment=TERMIN_STATUS_PATH=/var/www/ashianeh/termin/status.json
+Environment=TERMIN_CHECK_INTERVAL=180
+ExecStart=/opt/termincheck/.venv/bin/python BonnTerminBot.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
