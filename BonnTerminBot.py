@@ -15,14 +15,43 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 # --- Settings (override with environment variables) -------------------------
-CHECK_INTERVAL = int(os.getenv("TERMIN_CHECK_INTERVAL", "180"))  # seconds
+CHECK_INTERVAL = int(os.getenv("TERMIN_CHECK_INTERVAL", "180"))  # seconds between rounds
 STATUS_PATH = Path(os.getenv("TERMIN_STATUS_PATH", "/var/www/ashianeh/termin/status.json"))
 POSTCODE = os.getenv("TERMIN_POSTCODE", "53119")
-SERVICE_GROUP = os.getenv("TERMIN_SERVICE_GROUP", "Aufenthaltstitel zum Zweck der Bildung")
-SERVICE_LABEL = os.getenv("TERMIN_SERVICE_LABEL", "Aufenthaltstitel zum Zwecke")
 BOOKING_URL = "https://termine.bonn.de/m/auslaenderamt/extern/calendar/?uid=163e5a5b-3edb-4de1-97c7-b4922526085f&lang=de"
 START_URL = "https://termine.bonn.de/m/auslaenderamt/extern/calendar/session_expired?uid=163e5a5b-3edb-4de1-97c7-b4922526085f&lang=de"
 DEBUG_DIR = Path(os.getenv("TERMIN_DEBUG_DIR", "artifacts"))  # kept private, never in the web root
+GROUP_BILDUNG = "Aufenthaltstitel zum Zweck der Bildung"
+GROUP_ERWERB = "Aufenthaltstitel zum Zweck der Erwerbstätigkeit"
+
+# The services the Ashianeh guides cover. "select" is the id of the amount
+# drop-down on termine.bonn.de (checked 09.12.2026); if the city changes the
+# page, update these ids.
+SERVICES = [
+    {"key": "study", "group": GROUP_BILDUNG,
+     "select": "service_cbb7eefa-713a-4e8b-94b7-83de78a7ecf4",
+     "de": "Aufenthaltstitel zum Zwecke des Studiums",
+     "fa": "اقامت تحصیلی (دانشجویی)", "en": "Study permit"},
+    {"key": "jobsearch", "group": GROUP_ERWERB,
+     "select": "service_c1915482-5e88-4f9d-903a-f6a689ebbc99",
+     "de": "Aufenthaltstitel zum Zweck der Arbeitsplatzsuche im Anschluss an Aufenthalte im Bundesgebiet",
+     "fa": "جستجوی کار بعد از تحصیل", "en": "Job search after studies"},
+    {"key": "work", "group": GROUP_ERWERB,
+     "select": "service_e6fc09a7-4a7a-48ec-8108-817200266954",
+     "de": "Aufenthaltstitel zum Zweck der Erwerbstätigkeit bei Beschäftigung",
+     "fa": "اقامت کاری و بلوکارت", "en": "Work permit and Blue Card"},
+    {"key": "chance_degree", "group": GROUP_ERWERB,
+     "select": "service_efe67fb5-0eb2-45cd-ab92-4b9b688839d8",
+     "de": "Aufenthaltstitel in Verbindung mit der Chancenkarte mit anerkanntem Hochschulabschluss",
+     "fa": "کارت فرصت (مدرک شناخته‌شده)", "en": "Chancenkarte (recognised degree)"},
+    {"key": "chance_points", "group": GROUP_ERWERB,
+     "select": "service_8b671534-69a5-4844-8add-6bb8ebb2be39",
+     "de": "Aufenthaltstitel in Verbindung mit der Chancenkarte nach dem Punktesystem",
+     "fa": "کارت فرصت (امتیازی)", "en": "Chancenkarte (points system)"},
+]
+ONLY = [k.strip() for k in os.getenv("TERMIN_SERVICES", "").split(",") if k.strip()]
+if ONLY:
+    SERVICES = [s for s in SERVICES if s["key"] in ONLY]
 HISTORY_LEN = 40
 
 
@@ -47,7 +76,7 @@ def write_status(data):
     os.replace(tmp, STATUS_PATH)
 
 
-def record(state, note=""):
+def record(svc, state, note=""):
     """state: 'none' (no slots), 'slots' (slots seen), 'unknown', 'error'."""
     data = load_status()
     stamp = now_iso()
@@ -58,22 +87,37 @@ def record(state, note=""):
     day["checks"] += 1
     day[state] += 1
 
-    history = data.get("history", [])
-    # Only log changes of state, so the history stays short and useful.
-    if not history or history[-1]["state"] != state:
+    services = data.get("services", {})
+    cur = services.get(svc["key"], {})
+    history = cur.get("history", [])
+    if not history or history[-1]["state"] != state:  # log changes only
         history.append({"at": stamp, "state": state})
-    history = history[-HISTORY_LEN:]
+    cur.update({
+        "de": svc["de"], "fa": svc["fa"], "en": svc["en"],
+        "state": state, "note": note[:200], "last_check": stamp,
+        "history": history[-HISTORY_LEN:],
+    })
+    if state == "slots":
+        cur["last_slots_at"] = stamp
+    if state in ("none", "slots"):
+        cur["last_success"] = stamp
+    services[svc["key"]] = cur
+    # drop services that are no longer checked
+    keys = [s["key"] for s in SERVICES]
+    services = {k: services[k] for k in keys if k in services}
 
+    states = [v["state"] for v in services.values()]
+    overall = "slots" if "slots" in states else "none" if "none" in states else (states[-1] if states else state)
     data.update({
-        "service": SERVICE_GROUP,
         "booking_url": BOOKING_URL,
         "interval_seconds": CHECK_INTERVAL,
-        "state": state,
-        "note": note[:200],
+        "order": keys,
+        "services": services,
+        "state": overall,
         "last_check": stamp,
         "today": day,
-        "history": history,
     })
+    data.pop("history", None); data.pop("service", None); data.pop("note", None)
     if state == "slots":
         data["last_slots_at"] = stamp
     if state in ("none", "slots"):
@@ -92,15 +136,15 @@ async def save_debug(page, kind):
         print("Could not save debug files:", exc)
 
 
-async def check_once(page):
+async def check_once(page, svc):
     await page.goto(START_URL, wait_until="domcontentloaded", timeout=30000)
     await page.get_by_role("link", name="Neuen Termin buchen").click(timeout=20000)
     postcode_input = page.get_by_test_id("popup_input_field-f5d4648e-30f4-4825-a5ed-72b1803548cc")
     await postcode_input.click(timeout=20000)
     await postcode_input.fill(POSTCODE, timeout=20000)
     await page.get_by_test_id("next_popup").click(timeout=20000)
-    await page.get_by_role("group", name=SERVICE_GROUP).locator("i").click(timeout=20000)
-    await page.get_by_label(SERVICE_LABEL).select_option("1")
+    await page.get_by_role("group", name=svc["group"]).locator("i").first.click(timeout=20000)
+    await page.locator("#" + svc["select"]).select_option("1", timeout=20000)
     await page.get_by_test_id("button_next").click(timeout=20000)
     await page.wait_for_timeout(1500)
 
@@ -111,7 +155,7 @@ async def check_once(page):
     if ("auswahl des termins" in low or "suchen sie sich bitte ein datum" in low
             or "termin auswählen" in low or "kalender" in low):
         return "slots", ""
-    await save_debug(page, "unknown")
+    await save_debug(page, svc["key"] + "_unknown")
     return "unknown", text[:200]
 
 
@@ -130,20 +174,21 @@ async def main():
         loop = 0
         while True:
             loop += 1
-            try:
-                state, note = await check_once(page)
-                print(f"[{now_iso()}] check {loop}: {state}")
-                record(state, note)
-            except Exception as e:
-                print(f"[{now_iso()}] check {loop}: error: {e}")
-                record("error", str(e))
+            for svc in SERVICES:
                 try:
-                    await page.close()
-                except Exception:
-                    pass
-                page = await browser.new_page()
+                    state, note = await check_once(page, svc)
+                    print(f"[{now_iso()}] round {loop} {svc['key']}: {state}")
+                    record(svc, state, note)
+                except Exception as e:
+                    print(f"[{now_iso()}] round {loop} {svc['key']}: error: {e}")
+                    record(svc, "error", str(e))
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                    page = await browser.new_page()
+                await asyncio.sleep(10)  # small pause between services
             await asyncio.sleep(CHECK_INTERVAL)
-
 
 if __name__ == "__main__":
     asyncio.run(main())
